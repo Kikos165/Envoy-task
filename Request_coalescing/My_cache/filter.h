@@ -1,0 +1,66 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <list>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/synchronization/mutex.h"
+#include "source/extensions/filters/http/common/pass_through_filter.h"
+
+namespace Envoy {
+namespace Extensions {
+namespace HttpFilters {
+namespace MyCacheFilter {
+
+struct CacheEntry {
+  Http::ResponseHeaderMapPtr header_map;
+  std::vector<std::string> chunks;
+  size_t total_bytes{0};
+  std::chrono::steady_clock::time_point expires_at;
+  std::list<std::string>::iterator lru_it;
+};
+
+class SharedCache {
+public:
+  explicit SharedCache(size_t max_bytes = 64 * 1024 * 1024) : max_bytes_(max_bytes) {}
+
+  std::shared_ptr<CacheEntry>> get(std::string_view key, std::vector<std::string>& out_chunks);
+  void put(std::string&& key, CacheEntry&& cache_entry, std::vector<std::string> chunks, std::chrono::seconds ttl);
+
+private:
+  const size_t max_bytes_;
+  mutable absl::Mutex mu_;
+  size_t current_bytes_ ABSL_GUARDED_BY(mu_){0};
+  std::list<std::string> lru_list_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<absl::string_view, CacheEntry> hashe_map_ ABSL_GUARDED_BY(mu_);
+};
+
+class MyFilter : public Http::PassThroughFilter {
+public:
+  explicit MyFilter(std::shared_ptr<SharedCache> cache) : cache_(std::move(cache)) {}
+
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers,
+                                          bool end_stream) override;
+  Http::FilterHeadersStatus encodeHeaders(Http::ResponseHeaderMap& headers,
+                                          bool end_stream) override;
+  Http::FilterDataStatus encodeData(Buffer::Instance& data, bool end_stream) override;
+
+private:
+  std::shared_ptr<SharedCache> cache_;
+
+  std::string cache_key_;
+  bool should_cache_{false};
+  Http::ResponseHeaderMapPtr captured_headers_;
+  std::vector<std::string> captured_chunks_;
+  size_t captured_bytes_{0};
+};
+
+} // namespace MyCacheFilter
+} // namespace HttpFilters
+} // namespace Extensions
+} // namespace Envoy
