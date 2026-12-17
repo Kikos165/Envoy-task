@@ -7,10 +7,11 @@
 #include <string>
 #include <vector>
 
+#include "source/extensions/filters/http/common/pass_through_filter.h"
+
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
-#include "source/extensions/filters/http/common/pass_through_filter.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -27,10 +28,11 @@ struct CacheEntry {
 
 class SharedCache {
 public:
-  explicit SharedCache(size_t max_bytes = 64 * 1024 * 1024) : max_bytes_(max_bytes) {}
+  explicit SharedCache(size_t max_bytes = 64 * 1024 * 1024) : max_bytes_(max_bytes) {};
 
-  std::shared_ptr<CacheEntry>> get(std::string_view key, std::vector<std::string>& out_chunks);
-  void put(std::string&& key, CacheEntry&& cache_entry, std::vector<std::string> chunks, std::chrono::seconds ttl);
+  std::shared_ptr<CacheEntry> get(std::string_view key);
+  void put(std::string&& key, CacheEntry&& cache_entry, std::vector<std::string>&& chunks,
+           std::chrono::seconds ttl);
 
 private:
   const size_t max_bytes_;
@@ -52,7 +54,6 @@ public:
 
 private:
   std::shared_ptr<SharedCache> cache_;
-
   std::string cache_key_;
   bool should_cache_{false};
   Http::ResponseHeaderMapPtr captured_headers_;
