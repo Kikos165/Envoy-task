@@ -30,16 +30,16 @@ class SharedCache {
 public:
   explicit SharedCache(size_t max_bytes = 64 * 1024 * 1024) : max_bytes_(max_bytes) {};
 
-  std::shared_ptr<CacheEntry> get(std::string_view key);
-  void put(std::string&& key, CacheEntry&& cache_entry, std::vector<std::string>&& chunks,
-           std::chrono::seconds ttl);
-
+  std::shared_ptr<CacheEntry> get(absl::string_view key);
+  void put(std::string key, Http::ResponseHeaderMapPtr headers, std::vector<std::string> chunks,
+           size_t total_bytes, std::chrono::seconds ttl);
 private:
   const size_t max_bytes_;
   mutable absl::Mutex mu_;
   size_t current_bytes_ ABSL_GUARDED_BY(mu_){0};
   std::list<std::string> lru_list_ ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_map<absl::string_view, CacheEntry> hashe_map_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<absl::string_view, std::shared_ptr<CacheEntry>>
+      hashe_map_ ABSL_GUARDED_BY(mu_);
 };
 
 class MyFilter : public Http::PassThroughFilter {
