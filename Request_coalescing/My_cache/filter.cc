@@ -25,49 +25,158 @@ std::shared_ptr<CacheEntry> SharedCache::get(absl::string_view key) {
     lru_list_.splice(lru_list_.begin(), lru_list_, it->second->lru_it);
     return it->second;
   } else
-    return nullptr;
+      return nullptr;
+}
+
+void SharedCache::promoteNextWaiter(absl::string_view key) {
+  Waiter waiter;
+  std::string key_copy;
+
+  {
+    absl::MutexLock lock(&mu_);
+    auto it = processing_map_.find(key);
+    if (it == processing_map_.end()) {
+      return;
+    }
+    if (it->second.empty()) {
+      processing_map_.erase(it);
+      return;
+    }
+    waiter = std::move(it->second.back());
+    it->second.pop_back();
+    key_copy = std::string(key);
+  }
+
+  waiter.dispatcher->post([self = shared_from_this(),
+                           waiter = std::move(waiter),
+                           key_copy = std::move(key_copy)]() {
+
+    if (!*waiter.finished_) {
+      self->promoteNextWaiter(key_copy);
+      return;
+    }
+    waiter.promote();
+  });
+}
+
+void MyFilter::onDestroy() {
+  if (role_ == LookupRoles::Waiter) {
+    if (finished_) {
+      *finished_ = false;
+    }
+  } else if (role_ == LookupRoles::Fetcher && finished_ && !*finished_) {
+    cache_->promoteNextWaiter(cache_key_);
+  }
+}
+
+//
+void SharedCache::notifyWaiters(std::vector<Waiter> waiters,
+                                std::shared_ptr<CacheEntry> entry) {
+  for (auto& waiter : waiters) {
+    waiter.dispatcher->post([callbacks = waiter.callbacks,
+                             connected = waiter.finished_, entry]() {
+      if (!*connected) {
+        return;
+      }
+      if (entry == nullptr) {
+        callbacks->continueDecoding();
+        return;
+      }
+      auto cloned_headers =
+          Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*entry->header_map);
+      cloned_headers->addCopy(Http::LowerCaseString("x-cache"), "COALESCED");
+
+      const bool has_body = !entry->chunks.empty();
+      callbacks->encodeHeaders(std::move(cloned_headers), !has_body, "cache_coalesced");
+      for (size_t i = 0; i < entry->chunks.size(); ++i) {
+        if (!*connected) {
+          return;
+        }
+        const bool is_last = (i + 1 == entry->chunks.size());
+        Buffer::OwnedImpl buf(entry->chunks[i]);
+        callbacks->encodeData(buf, is_last);
+      }
+    });
+  }
+}
+
+void SharedCache::inform_waiters(absl::string_view key,
+                                 std::shared_ptr<CacheEntry> entry) {
+  std::vector<Waiter> waiters;
+  {
+    absl::MutexLock lock(&mu_);
+    if (auto it = processing_map_.find(key); it != processing_map_.end()) {
+      waiters = std::move(it->second);
+      processing_map_.erase(it);
+    }
+  }
+  notifyWaiters(std::move(waiters), std::move(entry));
 }
 
 void SharedCache::put(std::string key, Http::ResponseHeaderMapPtr headers,
                       std::vector<std::string> chunks, size_t total_bytes,
                       std::chrono::seconds ttl) {
+  std::vector<Waiter> waiters;
+  std::shared_ptr<CacheEntry> entry;
 
-  absl::MutexLock lock(&mu_);
+  {
+    absl::MutexLock lock(&mu_);
+    absl::string_view lookup_key = key;
 
-  if (total_bytes > max_bytes_) {
-    return;
-  }
-
-  // request was with same key was already there, so we remove it
-  if (auto old_it = hashe_map_.find(key); old_it != hashe_map_.end()) {
-    auto old_list_it = old_it->second->lru_it;
-    current_bytes_ -= old_it->second->total_bytes;
-    hashe_map_.erase(old_it);
-    lru_list_.erase(old_list_it);
-  }
-
-  while (!lru_list_.empty() && max_bytes_ < current_bytes_ + total_bytes) {
-    const auto& lru_key = lru_list_.back();
-    if (auto it = hashe_map_.find(lru_key); it != hashe_map_.end()) {
-      current_bytes_ -= it->second->total_bytes;
-      hashe_map_.erase(it);
+    if (total_bytes <= max_bytes_) {
+      if (auto old_it = hashe_map_.find(key); old_it != hashe_map_.end()) {
+      auto old_list_it = old_it->second->lru_it;
+      current_bytes_ -= old_it->second->total_bytes;
+      hashe_map_.erase(old_it);
+      lru_list_.erase(old_list_it);
     }
-    lru_list_.pop_back();
+
+    while (!lru_list_.empty() && max_bytes_ < current_bytes_ + total_bytes) {
+      const auto& lru_key = lru_list_.back();
+      if (auto it = hashe_map_.find(lru_key); it != hashe_map_.end()) {
+        current_bytes_ -= it->second->total_bytes;
+        hashe_map_.erase(it);
+      }
+      lru_list_.pop_back();
+    }
+
+      lru_list_.push_front(std::move(key));
+      auto begin_it = lru_list_.begin();
+      absl::string_view key_sv(*begin_it);
+      lookup_key = key_sv;
+
+      auto sh_ptr = std::make_shared<CacheEntry>();
+      sh_ptr->header_map = std::move(headers);
+      sh_ptr->chunks = std::move(chunks);
+      sh_ptr->total_bytes = total_bytes;
+      sh_ptr->expires_at = std::chrono::steady_clock::now() + ttl;
+      sh_ptr->lru_it = begin_it;
+
+      entry = sh_ptr;
+      hashe_map_.emplace(key_sv, std::move(sh_ptr));
+      current_bytes_ += total_bytes;
+    }
+
+    if (auto it = processing_map_.find(lookup_key); it != processing_map_.end()) {
+      waiters = std::move(it->second);
+      processing_map_.erase(it);
+    }
   }
 
-  lru_list_.push_front(std::move(key));
-  auto begin_it = lru_list_.begin();
-  absl::string_view key_sv(*begin_it);
+  notifyWaiters(std::move(waiters), std::move(entry));
+}
+//
 
-  auto sh_ptr = std::make_shared<CacheEntry>();
-  sh_ptr->header_map = std::move(headers);
-  sh_ptr->chunks = std::move(chunks);
-  sh_ptr->total_bytes = total_bytes;
-  sh_ptr->expires_at = std::chrono::steady_clock::now() + ttl;
-  sh_ptr->lru_it = begin_it;
-
-  hashe_map_.emplace(key_sv, std::move(sh_ptr));
-  current_bytes_ += total_bytes;
+LookupRoles SharedCache::fetchOrWait(absl::string_view key, Waiter waiter) {
+  absl::MutexLock lock(&mu_);
+  if (auto it = processing_map_.find(key); it != processing_map_.end()) {
+      it->second.push_back(std::move(waiter));
+      return LookupRoles::Waiter;
+  }
+  else {
+      processing_map_.emplace(std::string(key), std::vector<Waiter>());
+      return LookupRoles::Fetcher;
+  }
 }
 
 Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& headers,
@@ -83,8 +192,28 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
 
   // Cache MISS
   if (cache_entry_ptr == nullptr) {
-    should_cache_ = true;
-    return Http::FilterHeadersStatus::Continue;
+
+      auto promote_fn = [this]() {
+      role_ = LookupRoles::Fetcher;
+      *finished_ = false;  
+      decoder_callbacks_->continueDecoding();
+    };
+
+    Waiter waiter{&decoder_callbacks_->dispatcher(), decoder_callbacks_,
+                finished_, std::move(promote_fn)};
+
+    // fetch or wait for the cache entry to be ready
+    auto role = cache_->fetchOrWait(cache_key_, std::move(waiter));
+    if (role == LookupRoles::Waiter) {
+      role_ = LookupRoles::Waiter;
+      return Http::FilterHeadersStatus::StopIteration;
+    }
+    else if (role == LookupRoles::Fetcher) {
+      role_ = LookupRoles::Fetcher;
+      *finished_ = false;
+      return Http::FilterHeadersStatus::Continue;
+    }
+    //
   }
 
   // Cache HIT
@@ -106,12 +235,14 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
 Http::FilterHeadersStatus MyFilter::encodeHeaders(Http::ResponseHeaderMap& headers,
                                                   bool end_stream) {
   // from backend to envoy
-  if (!should_cache_) {
+  if (role_ != LookupRoles::Fetcher) {
     return Http::FilterHeadersStatus::Continue;
   }
 
   if (headers.getStatusValue() != "200") {
-    should_cache_ = false;
+    cache_->inform_waiters(cache_key_, nullptr);
+    *finished_ = true; 
+    role_ = LookupRoles::None;
     return Http::FilterHeadersStatus::Continue;
   }
 
@@ -120,7 +251,10 @@ Http::FilterHeadersStatus MyFilter::encodeHeaders(Http::ResponseHeaderMap& heade
   if (!content_length_sv.empty()) {
     size_t content_length = 0;
     if (!absl::SimpleAtoi(content_length_sv, &content_length) || content_length > max_file_length) {
-      should_cache_ = false;
+      // inform waiters that file is too large to cache
+      *finished_ = true; 
+      role_ = LookupRoles::None;
+      cache_->inform_waiters(cache_key_, nullptr);
       return Http::FilterHeadersStatus::Continue;
     }
   }
@@ -128,18 +262,19 @@ Http::FilterHeadersStatus MyFilter::encodeHeaders(Http::ResponseHeaderMap& heade
   captured_headers_ = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(headers);
   headers.addCopy(Http::LowerCaseString("x-cache"), "MISS");
 
-  // The header will not be followed by any other datac, because of end_stream == true, so we store
+  // The header will not be followed by any other data, because of end_stream == true, so we store
   // just the header
   if (end_stream) {
-    cache_->put(std::move(cache_key_), std::move(captured_headers_), std::move(captured_chunks_), 0,
+    cache_->put(cache_key_, std::move(captured_headers_), std::move(captured_chunks_), 0,
                 std::chrono::seconds(30));
-    should_cache_ = false;
+    *finished_ = true; 
+    role_ = LookupRoles::None;
   }
   return Http::FilterHeadersStatus::Continue;
 }
 
 Http::FilterDataStatus MyFilter::encodeData(Buffer::Instance& data, bool end_stream) {
-  if (!should_cache_) {
+  if (role_ != LookupRoles::Fetcher) {
     return Http::FilterDataStatus::Continue;
   }
 
@@ -147,9 +282,11 @@ Http::FilterDataStatus MyFilter::encodeData(Buffer::Instance& data, bool end_str
   const uint64_t chunk_len = data.length();
 
   if (chunk_len > MaxFileLength || MaxFileLength < captured_bytes_ + chunk_len) {
-    should_cache_ = false;
     captured_chunks_.clear();
     captured_headers_.reset();
+    *finished_ = true; 
+    role_ = LookupRoles::None;
+    cache_->inform_waiters(cache_key_, nullptr);
     return Http::FilterDataStatus::Continue;
   }
 
@@ -159,11 +296,11 @@ Http::FilterDataStatus MyFilter::encodeData(Buffer::Instance& data, bool end_str
   }
 
   if (end_stream) {
-    cache_->put(std::move(cache_key_), std::move(captured_headers_), std::move(captured_chunks_),
+    cache_->put(cache_key_, std::move(captured_headers_), std::move(captured_chunks_),
                 captured_bytes_, std::chrono::seconds(30));
-    should_cache_ = false;
+    *finished_ = true;
+    role_ = LookupRoles::None;
   }
-
   return Http::FilterDataStatus::Continue;
 }
 
