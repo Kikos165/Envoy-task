@@ -1,0 +1,39 @@
+The goal of the benchmark was to measure the overhead introduced by the custom MyCacheFilter HTTP cache filter into Envoy Proxy under high load on the cache HIT path.
+
+To prevent network latency or variable application performance from skewing the results, I set up a local isolated environment consisting of three separate components:
+nighthawk_client: Ran in a Docker container (--network=host) pinned to CPU cores 2 and 3 (--cpuset-cpus="2,3"), generating 20,000 requests/s.
+Tested Envoy (envoy-static): Ran with the custom MyCacheFilter pinned via taskset to core 0 (for --concurrency 1) or cores 0 and 1 (for --concurrency 2) 
+so the processes would not compete for CPU time and threads would not migrate between cores.
+Test backend (nh-upstream): A container running nighthawk_test_server (--cpuset-cpus="3", --use-dynamic-base-id to avoid shared memory collisions with Envoy), 
+returning a constant small response on the /small endpoint.
+
+For profiling, I built Envoy with the following command:
+bazel build -c opt --copt=-g --copt=-fno-omit-frame-pointer --strip=never //source/exe:envoy-static
+
+The -c opt mode ensured realistic production performance, while -g, -fno-omit-frame-pointer, and --strip=never preserved C++ function symbols and 
+readable call graphs in the binary for perf.
+
+Each test run followed the same sequence:
+Two curl -i requests to /small. The first triggered x-cache: MISS and stored the response in SharedCache; the second confirmed x-cache: HIT, 
+verifying that the subsequent load test actually tested the in-memory cache.
+Performance measurement and CPU profiling (perf record + Nighthawk): perf record ran in the background for 15 seconds attached to the envoy-static PID, 
+while a 15-second Nighthawk load test ran in the foreground. This produced client-side metrics (http_2xx, pool_overflow, latency percentiles p50–p99.9) 
+alongside a per-function CPU usage profile (the Self column for a function's own work vs. Children for work including called Envoy functions).
+
+When evaluating the initial profiles (perf_20k_c1.data, perf_20k_c2.data), I followed a two-step approach—perf highlighted runtime categories of
+ work and symptoms, while analyzing filter.cc and filter.h pinpointed the exact lines to fix:
+
+What perf + Nighthawk showed:
+Envoy with MyCacheFilter handles 20,000 RPS at 100% HIT.
+The SharedCache::mu_ lock is not a bottleneck (~0.10% CPU).
+The entire custom filter code accounts for under 1% CPU (0.98% in perf_20k_clean.data), with the remaining ~99% spent in Envoy itself and the Linux kernel.
+
+What code review showed (not perf):
+Inspecting the HIT path in filter.cc revealed three unnecessary operations on every HIT: std::make_shared<bool> for finished_, 
+a cache_key_ exceeding the SSO limit, and constructing the Waiter lambda.
+In v2, I removed these by introducing tryLookup(), lazy allocation of finished_, and a thread_local buffer.
+
+What verification showed after the change (v2):
+perf on v2 confirmed that the HIT path runs cleanly through tryLookup (0.14%) and sendHitResponse (0.24%), and that the Waiter lambda (decodeHeaders::$_0) disappeared from it.
+Honest measurement limitation: Because this was a micro-optimization inside a component that itself consumes only around 1% CPU—and perf samples the entire Envoy process—it 
+was not possible to reliably quantify the saved allocations in overall latency.

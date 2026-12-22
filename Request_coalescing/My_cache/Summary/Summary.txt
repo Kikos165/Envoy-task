@@ -1,0 +1,46 @@
+Goal and Overview
+
+This project implements a custom in-memory HTTP response cache filter (MyCacheFilter) for Envoy Proxy in C++ with byte-bounded LRU eviction, TTL expiration, and streaming request coalescing across worker threads.
+Key Design Decisions
+
+I use a single in-memory cache (SharedCache) shared across all Envoy worker threads. Each client request creates a new instance of my filter, which holds a pointer to the cache and uses it to check whether the response is already cached or needs to be fetched from the backend. Sharing one cache across workers avoids duplicating cached objects in memory and makes request coalescing work even when concurrent requests land on different worker threads.
+
+I found that four main Envoy filter methods are enough for this task: decodeHeaders, encodeHeaders, encodeData, and onDestroy (which always runs when the client stream ends or disconnects).
+Lookup and Coalescing: In decodeHeaders, I check whether the request is in the cache and its TTL has not expired. If it is valid, I send the cached response directly back to the client; otherwise, I forward the request toward the backend. If another client arrives requesting the same resource while it is already being fetched, it is added to processing_map_ as a waiter. It first receives any headers and chunks the fetcher has already read from the backend, and then receives the remaining chunks alongside the fetcher in real time.
+Thread Safety and Disconnections: Envoy callbacks are never called while holding the cache mutex—updates are posted onto each waiter's own Event::Dispatcher. If a waiter disconnects, onDestroy sets its *finished_ flag to false so any pending posted callbacks safely ignore it and it stops receiving data without risking use-after-free bugs.
+Eviction and Size Limits: When a request hits an entry in the cache, that entry is moved to the front of the LRU list. When the cache runs out of space, items are evicted from the back of the list—the least recently used entries. The cache capacity is set to 64 MB, which felt sufficient for testing. The maximum cacheable file size is 4 MB; larger responses are streamed straight from the backend to the client without caching. Fetcher Failure Handling: If the fetcher disconnects before response headers are received (publishHeaders has not run yet), the next waiting client is promoted to become the new fetcher. If headers have already been sent to waiters, their streams are reset (resetStream), because partial data has already been transmitted and there is no simple way to resume mid-stream.
+
+Challenges Encountered & How They Were Solved
+
+The hardest part at the beginning was figuring out how Envoy works internally—which filter APIs are available and how to use them safely across worker threads. I also initially implemented the cache by buffering the entire backend response first and sending it to all waiting clients at once. Since the specification required streaming data to waiters as soon as it arrives, I had to rework a large portion of the implementation to forward chunks incrementally while handling late-joining waiters cleanly.
+Performance Evaluation
+
+Maintainability, Scalability & Security Analysis
+
+Maintainability: To be honest, the code is not very easy to extend right now—most of the cache storage, coalescing logic, and HTTP filter code live together in filter.cc, and values like the 64 MB cache limit, 4 MB max object size, and 30-second TTL are hardcoded instead of coming from Envoy's Protobuf configuration. There is also no encodeTrailers() implementation yet, so responses ending with HTTP trailers would not mark the stream as finished properly. If I were starting over now that I understand Envoy, I would separate these responsibilities much more cleanly.
+Security: There are a few clear gaps in the current prototype. First, if a malicious or very slow client becomes the fetcher and intentionally slows down reading or disconnects partway through a large transfer, it can slow down all coalesced waiters and force them to restart. Second, the filter currently caches any GET returning 200 OK without checking Authorization, Cookie, or Cache-Control: private / no-store, which in production could leak one user's private response to another.
+
+Pros, Cons & Where the Solution Is (and Isn't) Optimal
+
+Pros: Combines both TTL expiration and LRU eviction: I first check whether an entry's TTL has expired (treating it as invalid if so), and when the cache fills up so a new entry does not fit, I evict the least recently used entries. Streams responses incrementally to coalesced waiters and keeps CPU overhead very low (~1%) for small cached responses.
+Cons: I do not account for HTTP header size or map/list metadata in the cache byte limit—only the body payload is counted. If the cache filled up with header-only (empty-body) responses, it would never detect that it is full and memory could grow unbounded. Some code is repeated across methods and could be consolidated (e.g., header cloning and hardcoded constants). abortCoalescing (and the overall non-200 handling) could be improved: when the backend returns a non-200 status code, every waiter is currently sent straight to the backend to fetch the same error independently.
+
+What Could Be Improved
+
+Watermarking and slow consumers: I do not currently handle Envoy's buffer watermarks/backpressure—if one or more waiters cannot consume data as fast as the fetcher produces it, or if the fetcher itself is slow, it is not handled gracefully.
+Zero-copy body delivery: On every HIT, sendHitResponse copies the cached chunks into a new Buffer::OwnedImpl. For small test responses this barely mattered, but for larger files (up to 4 MB), passing immutable chunks zero-copy via Buffer::BufferFragmentImpl would save significant memory bandwidth.
+Mid-stream fetcher failure: Right now, if the fetcher disconnects after headers have already been sent, all waiters receive resetStream. Recovering mid-stream without resetting waiters would require much more complex logic (such as resuming from the backend via HTTP Range requests), which is why I kept resetStream as the simpler, safer default for now.
+
+What I Would Do Differently in a Large-Scale Production Environment
+
+In a real production deployment, I would focus much more heavily on maintainability, scalability, and HTTP correctness:
+Handle edge cases around unexpected disconnects and slow consumers explicitly (for example, applying backpressure or detaching/disconnecting slow waiters once they hit a watermark limit so they cannot stall the fetcher or consume unbounded memory).
+
+For high core counts and large files, move to a sharded cache (or lighter read-friendly eviction instead of mutating an LRU list under a single global lock) and serve cached bodies zero-copy via BufferFragmentImpl.
+
+Time Breakdown
+
+Overall, I spent roughly one week on the project, averaging around 6 hours per day (40 hours total): 
+3 days getting oriented in the Envoy codebase, Bazel build system, and Envoy's filter/threading model.
+2–3 days implementing the cache, rewriting coalescing from full buffering to streaming, and debugging edge cases.
+1–2 days setting up Nighthawk and perf profiling (which I had not used before), analyzing the results.

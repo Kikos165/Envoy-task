@@ -48,7 +48,7 @@ struct CacheEntry {
 struct LookupResult {
   LookupRoles role{LookupRoles::None};
   std::shared_ptr<CacheEntry> entry;
-  std::shared_ptr<DistributedEntry> in_flight;
+  std::shared_ptr<DistributedEntry> fetcher_entry_;
 };
 
 class SharedCache : public std::enable_shared_from_this<SharedCache> {
@@ -66,6 +66,7 @@ public:
   void publishChunk(absl::string_view key, const std::shared_ptr<DistributedEntry>& from_fetcher,
                     std::shared_ptr<const std::string> chunk, bool end_stream,
                     std::chrono::seconds ttl);
+  std::shared_ptr<const CacheEntry> tryLookup(absl::string_view key);
 
 private:
   const size_t max_bytes_;
@@ -78,13 +79,12 @@ private:
       processing_map_ ABSL_GUARDED_BY(mu_);
   void unlockedPut(absl::string_view key, DistributedEntry& from_fetcher, std::chrono::seconds ttl)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void resetWaiter(Waiter& waiter) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 };
 
 class MyFilter : public Http::PassThroughFilter {
 public:
-  explicit MyFilter(std::shared_ptr<SharedCache> cache) : cache_(std::move(cache)) {
-    finished_ = std::make_shared<bool>(true);
-  }
+  explicit MyFilter(std::shared_ptr<SharedCache> cache) : cache_(std::move(cache)) {}
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers,
                                           bool end_stream) override;
   Http::FilterHeadersStatus encodeHeaders(Http::ResponseHeaderMap& headers,

@@ -13,7 +13,7 @@ namespace HttpFilters {
 namespace MyCacheFilter {
 
 void SharedCache::failCoalescing(absl::string_view key,
-                               std::shared_ptr<DistributedEntry> fetcher_entry) {
+                                 std::shared_ptr<DistributedEntry> fetcher_entry) {
   if (!fetcher_entry) {
     return;
   }
@@ -83,6 +83,9 @@ void SharedCache::promoteNextWaiter(absl::string_view key,
   });
 }
 
+/**
+ * This function is called when any client connection is closed
+ */
 void MyFilter::onDestroy() {
   if (role_ == LookupRoles::Waiter) {
     if (finished_) {
@@ -90,6 +93,28 @@ void MyFilter::onDestroy() {
     }
   } else if (role_ == LookupRoles::Fetcher && finished_ && !*finished_) {
     cache_->failCoalescing(cache_key_, std::move(fetcher_entry_));
+  }
+}
+
+const Http::LowerCaseString& xCacheHeader() {
+  static const Http::LowerCaseString kXCache("x-cache");
+  return kXCache;
+}
+
+constexpr absl::string_view kCacheHit = "HIT";
+constexpr absl::string_view kCacheCoalesced = "COALESCED";
+
+void sendHitResponse(Http::StreamDecoderFilterCallbacks& callbacks, const CacheEntry& entry) {
+  auto cloned_headers = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*entry.header_map);
+  cloned_headers->addReference(xCacheHeader(), kCacheHit);
+
+  const bool has_body = !entry.chunks.empty();
+  callbacks.encodeHeaders(std::move(cloned_headers), !has_body, "cache_hit");
+
+  for (size_t i = 0; i < entry.chunks.size(); ++i) {
+    const bool is_last = (i + 1 == entry.chunks.size());
+    Buffer::OwnedImpl buf(*entry.chunks[i]);
+    callbacks.encodeData(buf, is_last);
   }
 }
 
@@ -162,9 +187,31 @@ LookupResult SharedCache::fetchOrWait(absl::string_view key, Waiter waiter) {
   }
 
   result.role = LookupRoles::Fetcher;
-  result.in_flight = std::make_shared<DistributedEntry>();
-  processing_map_.emplace(std::string(key), result.in_flight);
+  result.fetcher_entry_ = std::make_shared<DistributedEntry>();
+  processing_map_.emplace(std::string(key), result.fetcher_entry_);
   return result;
+}
+
+/**
+ * check if the entry is in cache and not expired, if so return it, otherwise return nullptr
+ */
+std::shared_ptr<const CacheEntry> SharedCache::tryLookup(absl::string_view key) {
+  absl::MutexLock lock(&mu_);
+  auto it = hashe_map_.find(key);
+  if (it == hashe_map_.end()) {
+    return nullptr;
+  }
+
+  if (it->second->expires_at < std::chrono::steady_clock::now()) {
+    auto list_it = it->second->lru_it;
+    current_bytes_ -= it->second->total_bytes;
+    hashe_map_.erase(it);
+    lru_list_.erase(list_it);
+    return nullptr;
+  }
+
+  lru_list_.splice(lru_list_.begin(), lru_list_, it->second->lru_it);
+  return it->second;
 }
 
 /**
@@ -172,17 +219,24 @@ LookupResult SharedCache::fetchOrWait(absl::string_view key, Waiter waiter) {
  */
 Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& headers,
                                                   bool end_stream) {
-
-  // I care only about cache GET requests
   if (headers.getMethodValue() != "GET" || !end_stream) {
     return Http::FilterHeadersStatus::Continue;
   }
 
-  // Construct cache key based on method, host, and path
-  cache_key_ = absl::StrCat(headers.getMethodValue(), ":", headers.getHostValue(), ":",
-                            headers.getPathValue());
+  thread_local std::string lookup_key;
+  lookup_key.clear();
+  absl::StrAppend(&lookup_key, headers.getMethodValue(), ":", headers.getHostValue(), ":",
+                  headers.getPathValue());
 
-  // lambda function used to change role to Fetcher if previous Fetcher disconnects
+  if (auto hit = cache_->tryLookup(lookup_key); hit != nullptr) {
+    sendHitResponse(*decoder_callbacks_, *hit);
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+
+  // Pomalá cesta (MISS / coalescing): teprve tady alokujeme klíč, finished_ a Waiter
+  cache_key_.assign(lookup_key);
+  finished_ = std::make_shared<bool>(true);  // pro Waitera znamená true = stále připojený
+
   auto promote_fn = [this](std::shared_ptr<DistributedEntry> entry) {
     role_ = LookupRoles::Fetcher;
     fetcher_entry_ = std::move(entry);
@@ -197,7 +251,7 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
 
   if (res.role == LookupRoles::Fetcher) {
     role_ = LookupRoles::Fetcher;
-    fetcher_entry_ = std::move(res.in_flight);
+    fetcher_entry_ = std::move(res.fetcher_entry_);
     *finished_ = false;
     return Http::FilterHeadersStatus::Continue;
   }
@@ -206,7 +260,7 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
     role_ = LookupRoles::Waiter;
     if (res.entry != nullptr) {
       auto cloned = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*res.entry->header_map);
-      cloned->addCopy(Http::LowerCaseString("x-cache"), "COALESCED");
+      cloned->addReference(xCacheHeader(), kCacheCoalesced);
       decoder_callbacks_->encodeHeaders(std::move(cloned), false, "cache_coalesced");
 
       for (const auto& chunk : res.entry->chunks) {
@@ -222,41 +276,13 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
     return Http::FilterHeadersStatus::StopIteration;
   }
 
-  // Cache HIT (res.role == LookupRoles::Hit)
-  auto cloned_headers = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*res.entry->header_map);
-  cloned_headers->addCopy(Http::LowerCaseString("x-cache"), "HIT");
-
-  const bool has_body = !res.entry->chunks.empty();
-  decoder_callbacks_->encodeHeaders(std::move(cloned_headers), !has_body, "cache_hit");
-
-  for (size_t i = 0; i < res.entry->chunks.size(); ++i) {
-    const bool is_last = (i + 1 == res.entry->chunks.size());
-    Buffer::OwnedImpl buf(*res.entry->chunks[i]);
-    decoder_callbacks_->encodeData(buf, is_last);
-  }
+  sendHitResponse(*decoder_callbacks_, *res.entry);
   return Http::FilterHeadersStatus::StopIteration;
 }
 
-void SharedCache::abortCoalescing(absl::string_view key) {
-  std::vector<Waiter> waiters;
-  {
-    absl::MutexLock lock(&mu_);
-    if (auto it = processing_map_.find(key); it != processing_map_.end()) {
-      waiters = std::move(it->second->waiters);
-      processing_map_.erase(it);
-    }
-  }
-
-  for (auto& waiter : waiters) {
-    waiter.dispatcher->post([callbacks = waiter.callbacks, connected = waiter.finished_]() {
-      if (!*connected) {
-        return;
-      }
-      callbacks->continueDecoding();
-    });
-  }
-}
-
+/**
+ * We publish headers to all waiters waiting to the answer from the backend
+ */
 void SharedCache::publishHeaders(absl::string_view key,
                                  std::shared_ptr<DistributedEntry> fetcher_entry,
                                  std::shared_ptr<const Http::ResponseHeaderMap> shared_headers,
@@ -284,6 +310,29 @@ void SharedCache::publishHeaders(absl::string_view key,
           cloned->addCopy(Http::LowerCaseString("x-cache"), "COALESCED");
           callbacks->encodeHeaders(std::move(cloned), end_stream, "cache_coalesced");
         });
+  }
+}
+
+/**
+ * Cancels coalescing for all waiters waiting to the answer from the backend
+ */
+void SharedCache::abortCoalescing(absl::string_view key) {
+  std::vector<Waiter> waiters;
+  {
+    absl::MutexLock lock(&mu_);
+    if (auto it = processing_map_.find(key); it != processing_map_.end()) {
+      waiters = std::move(it->second->waiters);
+      processing_map_.erase(it);
+    }
+  }
+
+  for (auto& waiter : waiters) {
+    waiter.dispatcher->post([callbacks = waiter.callbacks, connected = waiter.finished_]() {
+      if (!*connected) {
+        return;
+      }
+      callbacks->continueDecoding();
+    });
   }
 }
 
