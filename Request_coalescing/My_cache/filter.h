@@ -25,7 +25,7 @@ struct DistributedEntry;
 struct Waiter {
   Event::Dispatcher* dispatcher;
   Http::StreamDecoderFilterCallbacks* callbacks;
-  std::shared_ptr<bool> finished_ = std::make_shared<bool>(true); ;
+  std::shared_ptr<bool> finished_;
   std::function<void(std::shared_ptr<DistributedEntry>)> promote;
 };
 
@@ -98,6 +98,7 @@ private:
   std::shared_ptr<SharedCache> cache_;
   std::string cache_key_;
   std::shared_ptr<DistributedEntry> fetcher_entry_;
+  void finishFetching();
 };
 
 } // namespace MyCacheFilter
