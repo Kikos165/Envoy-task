@@ -156,7 +156,7 @@ void SharedCache::unlockedPut(absl::string_view key, DistributedEntry& fetcher_e
 LookupResult SharedCache::fetchOrWait(absl::string_view key, Waiter waiter) {
   absl::MutexLock lock(&mu_);
   LookupResult result;
-
+  
   // CACHE HIT
   if (auto it = hashe_map_.find(key); it != hashe_map_.end()) {
     if (it->second->expires_at < std::chrono::steady_clock::now()) {
@@ -223,8 +223,7 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
     return Http::FilterHeadersStatus::Continue;
   }
 
-  thread_local std::string lookup_key;
-  lookup_key.clear();
+  std::string lookup_key;
   absl::StrAppend(&lookup_key, headers.getMethodValue(), ":", headers.getHostValue(), ":",
                   headers.getPathValue());
 
@@ -233,9 +232,7 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
     return Http::FilterHeadersStatus::StopIteration;
   }
 
-  // Pomalá cesta (MISS / coalescing): teprve tady alokujeme klíč, finished_ a Waiter
-  cache_key_.assign(lookup_key);
-  finished_ = std::make_shared<bool>(true);  // pro Waitera znamená true = stále připojený
+  cache_key_ = lookup_key;
 
   auto promote_fn = [this](std::shared_ptr<DistributedEntry> entry) {
     role_ = LookupRoles::Fetcher;
@@ -438,13 +435,14 @@ Http::FilterDataStatus MyFilter::encodeData(Buffer::Instance& data, bool end_str
     return Http::FilterDataStatus::Continue;
   }
 
+  constexpr size_t max_ttl = 30;
   std::shared_ptr<const std::string> chunk;
   if (data.length() > 0) {
     chunk = std::make_shared<const std::string>(data.toString());
   }
 
   cache_->publishChunk(cache_key_, fetcher_entry_, std::move(chunk), end_stream,
-                       std::chrono::seconds(30));
+                       std::chrono::seconds(max_ttl));
 
   if (end_stream) {
     *finished_ = true;

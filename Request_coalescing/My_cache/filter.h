@@ -25,7 +25,7 @@ struct DistributedEntry;
 struct Waiter {
   Event::Dispatcher* dispatcher;
   Http::StreamDecoderFilterCallbacks* callbacks;
-  std::shared_ptr<bool> finished_;
+  std::shared_ptr<bool> finished_ = std::make_shared<bool>(true); ;
   std::function<void(std::shared_ptr<DistributedEntry>)> promote;
 };
 
