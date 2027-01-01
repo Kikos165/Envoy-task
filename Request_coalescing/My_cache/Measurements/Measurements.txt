@@ -23,6 +23,8 @@ alongside a per-function CPU usage profile (the Self column for a function's own
 What measurements showed:
 The entire custom filter code accounts for under 1% CPU, with the remaining ~99% spent in Envoy itself and the Linux kernel.
 
-Using FlameGraph I found out that this might slows me down a bit: Envoy::Http::HeaderMapImpl::copyFrom 
-(I verify it in the evening 28.12.) It could be caused by these lines:
-auto cloned = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*res.entry->header_map);
+Using FlameGraph, I found out that Envoy::Http::HeaderMapImpl::copyFrom might slow the filter down a bit. So I tried to reduce header copying to a minimum, 
+and in my improved version, it can be seen that copyFrom is no longer a problem—addReference showed up instead. 
+In summary, the new version is faster and more efficient than the previous one. When Envoy runs on one thread, 
+copyFrom took 2.19% of total CPU time, and now with addReference it is only 1.42%. 
+When I run Envoy with 2 threads, the difference is roughly 15% in favor of addReference.

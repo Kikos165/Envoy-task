@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include "source/extensions/filters/http/common/pass_through_filter.h"
 
@@ -22,6 +23,8 @@ enum class LookupRoles { None, Hit, Waiter, Fetcher };
 
 struct DistributedEntry;
 
+using CachedHeaders = std::vector<std::pair<Http::LowerCaseString, std::string>>;
+
 struct Waiter {
   Event::Dispatcher* dispatcher;
   Http::StreamDecoderFilterCallbacks* callbacks;
@@ -32,13 +35,13 @@ struct Waiter {
 struct DistributedEntry {
   bool caching_aborted{false};
   std::vector<Waiter> waiters;
-  std::shared_ptr<const Http::ResponseHeaderMap> headers;
+  std::shared_ptr<const CachedHeaders> headers;
   std::vector<std::shared_ptr<const std::string>> chunks;
   size_t total_bytes{0};
 };
 
 struct CacheEntry {
-  std::shared_ptr<const Http::ResponseHeaderMap> header_map;
+  std::shared_ptr<const CachedHeaders> headers;
   std::vector<std::shared_ptr<const std::string>> chunks;
   size_t total_bytes{0};
   std::chrono::steady_clock::time_point expires_at;
@@ -60,7 +63,7 @@ public:
   void abortCoalescing(absl::string_view key);
   void failCoalescing(absl::string_view key, std::shared_ptr<DistributedEntry> from_fetcher);
   void publishHeaders(absl::string_view key, std::shared_ptr<DistributedEntry> from_fetcher,
-                      std::shared_ptr<const Http::ResponseHeaderMap> shared_headers,
+                      std::shared_ptr<const CachedHeaders> shared_headers,
                       bool end_stream, std::chrono::seconds ttl);
 
   void publishChunk(absl::string_view key, const std::shared_ptr<DistributedEntry>& from_fetcher,
@@ -82,6 +85,7 @@ private:
   void resetWaiter(Waiter& waiter) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 };
 
+
 class MyFilter : public Http::PassThroughFilter {
 public:
   explicit MyFilter(std::shared_ptr<SharedCache> cache) : cache_(std::move(cache)) {}
@@ -99,6 +103,7 @@ private:
   std::string cache_key_;
   std::shared_ptr<DistributedEntry> fetcher_entry_;
   void finishFetching();
+  std::shared_ptr<const CacheEntry> active_hit_entry_;
 };
 
 } // namespace MyCacheFilter

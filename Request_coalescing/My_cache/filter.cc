@@ -44,7 +44,6 @@ void SharedCache::failCoalescing(absl::string_view key,
         return;
       }
       callbacks->resetStream(Http::StreamResetReason::LocalReset, "");
-      ;
     });
   }
 }
@@ -92,7 +91,7 @@ void SharedCache::promoteNextWaiter(absl::string_view key,
 }
 
 /**
- * This function is called when any client connection is closed
+ *  This function is called when any client connection is closed
  */
 void MyFilter::onDestroy() {
   if (role_ == LookupRoles::Waiter) {
@@ -114,7 +113,12 @@ constexpr absl::string_view COALESCED = "COALESCED";
 constexpr absl::string_view MISS = "MISS";
 
 void sendHitResponse(Http::StreamDecoderFilterCallbacks& callbacks, const CacheEntry& entry) {
-  auto cloned_headers = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*entry.header_map);
+  auto cloned_headers = Http::ResponseHeaderMapImpl::create();
+  if (entry.headers) {
+    for (const auto& [key, value] : *entry.headers) {
+      cloned_headers->addReference(key, value);
+    }
+  }
   cloned_headers->addReference(xCacheHeader(), HIT);
 
   const bool has_body = !entry.chunks.empty();
@@ -151,7 +155,7 @@ void SharedCache::unlockedPut(absl::string_view key, DistributedEntry& fetcher_e
     absl::string_view key_sv(*begin_it);
 
     auto sh_ptr = std::make_shared<CacheEntry>();
-    sh_ptr->header_map = std::move(fetcher_entry.headers);
+    sh_ptr->headers = std::move(fetcher_entry.headers);
     sh_ptr->chunks = std::move(fetcher_entry.chunks);
     sh_ptr->total_bytes = fetcher_entry.total_bytes;
     sh_ptr->expires_at = std::chrono::steady_clock::now() + ttl;
@@ -187,7 +191,7 @@ LookupResult SharedCache::fetchOrWait(absl::string_view key, Waiter waiter) {
     result.role = LookupRoles::Waiter;
     if (it->second->headers != nullptr) {
       auto snap = std::make_shared<CacheEntry>();
-      snap->header_map = it->second->headers;
+      snap->headers = it->second->headers;
       snap->chunks = it->second->chunks;
       result.entry = std::move(snap);
     }
@@ -237,7 +241,8 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
                   headers.getPathValue());
 
   if (auto hit = cache_->tryLookup(lookup_key); hit != nullptr) {
-    sendHitResponse(*decoder_callbacks_, *hit);
+    active_hit_entry_ = std::move(hit);
+    sendHitResponse(*decoder_callbacks_, *active_hit_entry_);
     return Http::FilterHeadersStatus::StopIteration;
   }
   finished_ = std::make_shared<bool>(true);
@@ -265,11 +270,17 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
   if (res.role == LookupRoles::Waiter) {
     role_ = LookupRoles::Waiter;
     if (res.entry != nullptr) {
-      auto cloned = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*res.entry->header_map);
+      active_hit_entry_ = std::move(res.entry);
+      auto cloned = Http::ResponseHeaderMapImpl::create();
+      if (active_hit_entry_->headers) {
+        for (const auto& [key, value] : *active_hit_entry_->headers) {
+          cloned->addReference(key, value);
+        }
+      }
       cloned->addReference(xCacheHeader(), COALESCED);
       decoder_callbacks_->encodeHeaders(std::move(cloned), false, "cache_coalesced");
 
-      for (const auto& chunk : res.entry->chunks) {
+      for (const auto& chunk : active_hit_entry_->chunks) {
         if (!*finished_) {
           return Http::FilterHeadersStatus::StopIteration;
         }
@@ -282,7 +293,8 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
     return Http::FilterHeadersStatus::StopIteration;
   }
 
-  sendHitResponse(*decoder_callbacks_, *res.entry);
+  active_hit_entry_ = std::move(res.entry);
+  sendHitResponse(*decoder_callbacks_, *active_hit_entry_);
   return Http::FilterHeadersStatus::StopIteration;
 }
 
@@ -291,7 +303,7 @@ Http::FilterHeadersStatus MyFilter::decodeHeaders(Http::RequestHeaderMap& header
  */
 void SharedCache::publishHeaders(absl::string_view key,
                                  std::shared_ptr<DistributedEntry> fetcher_entry,
-                                 std::shared_ptr<const Http::ResponseHeaderMap> shared_headers,
+                                 std::shared_ptr<const CachedHeaders> shared_headers,
                                  bool end_stream, std::chrono::seconds ttl) {
   std::vector<Waiter> waiters_copy;
 
@@ -312,8 +324,13 @@ void SharedCache::publishHeaders(absl::string_view key,
           if (!*connected) {
             return;
           }
-          auto cloned = Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*shared_headers);
-          cloned->addCopy(xCacheHeader(), COALESCED);
+          auto cloned = Http::ResponseHeaderMapImpl::create();
+          if (shared_headers) {
+            for (const auto& [header_key, header_val] : *shared_headers) {
+              cloned->addCopy(header_key, header_val);
+            }
+          }
+          cloned->addReference(xCacheHeader(), COALESCED);
           callbacks->encodeHeaders(std::move(cloned), end_stream, "cache_coalesced");
         });
   }
@@ -359,11 +376,11 @@ Http::FilterHeadersStatus MyFilter::encodeHeaders(Http::ResponseHeaderMap& heade
   }
 
   // max 4MB file size limit for caching, otherwise load from backend one by one
-  constexpr size_t MaxFileLenght = 4 * 1024 * 1024;
+  constexpr size_t MaxFileLength = 4 * 1024 * 1024;
   const absl::string_view content_length_sv = headers.getContentLengthValue();
   if (!content_length_sv.empty()) {
     size_t content_length = 0;
-    if (!absl::SimpleAtoi(content_length_sv, &content_length) || content_length > MaxFileLenght) {
+    if (!absl::SimpleAtoi(content_length_sv, &content_length) || content_length > MaxFileLength) {
       // inform waiters that file is too large to cache
       cache_->abortCoalescing(cache_key_);
       finishFetching();
@@ -371,12 +388,17 @@ Http::FilterHeadersStatus MyFilter::encodeHeaders(Http::ResponseHeaderMap& heade
     }
   }
 
-  std::shared_ptr<const Http::ResponseHeaderMap> shared_headers =
-      Http::createHeaderMap<Http::ResponseHeaderMapImpl>(headers);
-  headers.addCopy(xCacheHeader(), MISS);
+  auto cached_headers = std::make_shared<CachedHeaders>();
+  cached_headers->reserve(headers.size());
+  headers.iterate([&cached_headers](const Http::HeaderEntry& header) -> Http::HeaderMap::Iterate {
+    cached_headers->emplace_back(Http::LowerCaseString(header.key().getStringView()),
+                                 std::string(header.value().getStringView()));
+    return Http::HeaderMap::Iterate::Continue;
+  });
+  headers.addReference(xCacheHeader(), MISS);
 
   constexpr size_t max_ttl = 30;
-  cache_->publishHeaders(cache_key_, fetcher_entry_, std::move(shared_headers), end_stream,
+  cache_->publishHeaders(cache_key_, fetcher_entry_, std::move(cached_headers), end_stream,
                          std::chrono::seconds(max_ttl));
 
   if (end_stream) {
