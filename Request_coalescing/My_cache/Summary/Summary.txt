@@ -37,8 +37,6 @@ What I Would Do Differently in a Large-Scale Production Environment
 In a real production deployment, I would focus much more heavily on maintainability, scalability, and HTTP correctness:
 Handle edge cases around unexpected disconnects and slow consumers explicitly (for example, applying backpressure or detaching/disconnecting slow waiters once they hit a watermark limit so they cannot stall the fetcher or consume unbounded memory).
 
-For high core counts and large files, move to a sharded cache (or lighter read-friendly eviction instead of mutating an LRU list under a single global lock) and serve cached bodies zero-copy via BufferFragmentImpl.
-
 Time Breakdown
 
 Overall, I spent roughly one week on the project, averaging around 6 hours per day (40 hours total): 
