@@ -1,0 +1,50 @@
+Watermarking is used when a client cannot keep up with receiving data from Envoy—meaning it does not send ACKs fast enough, for example because its own receive buffer is full. 
+As a result, data stops being sent from the socket buffer on the server side, while Envoy's buffer keeps filling up. Once it crosses the high watermark, 
+Envoy stops pulling more data into its buffer and waits until the kernel buffer drains. 
+Once the kernel buffer empties, data starts being sent from Envoy into it again, and when Envoy's buffer drops to the low watermark, 
+reading new data into Envoy's buffer resumes.
+
+In my solution, I did not implement watermarking—currently, I do not account for slower clients. 
+In my implementation, inside publishChunk(), the Fetcher (which reads data from the server) copies the data into a std::shared_ptr<const std::string> 
+and immediately sends it via dispatcher->post(...) to all waiting clients, regardless of how much data they can absorb. 
+A slow Waiter can hit its high watermark, but this information never reaches the Fetcher. Similarly, if a Waiter joins late, it receives all the data sent so 
+far all at once, even if it may not have room for it.
+
+Watermarking should work for the Fetcher, since the request goes upstream to the server, but Waiters paused in StopIteration have no way to propagate a readDisable signal. 
+So if a Waiter's outgoing buffer fills up, onAboveWriteBufferHighWatermark() fires, but it cannot go any further and cannot call readDisable on the upstream connection. 
+I would need some way to share this downstream information from the Waiter with the Fetcher so it slows down sending. 
+Another problem can occur if the Fetcher slows down because it cannot keep up while the Waiters can—the Waiters then stop receiving data and may potentially time out.
+
+To handle watermarking on the Waiter side, I would use a boolean flag and a counter measuring how many Waiters cannot keep up. 
+When a Waiter that cannot keep up drains its buffer, the counter is decremented. When onAboveWriteBufferHighWatermark() arrives from downstream, 
+the counter is incremented, the boolean is updated if the counter was 0, and this message is sent to the Fetcher, which calls readDisable(true). 
+When a Waiter receives onBelowWriteBufferLowWatermark(), the counter is decremented, and if it is 0, a message is sent to the Fetcher to call readDisable(false).
+ The problem is that if there is a single slow Waiter or Fetcher, it slows down everyone else. It would be possible to disconnect slower Waiters, 
+ though that would make my implementation more complex. onDestroy() would also need to be updated, because if a Waiter disconnects, 
+ it has to be subtracted from the counter if it had been added there.
+
+HTTP/1.0
+Only one request runs on a single TCP connection, and the connection normally closes after the response. For watermarking, 
+this is the simplest case—each client has its own connection and its own buffer. When one client is slow and its buffer fills past the high watermark, 
+only that single connection is paused, and the other connections continue running without restriction. 
+The problem therefore only arises within the coalescing group itself (when a slow Waiter has no way to pause the Fetcher).
+
+HTTP/1.1
+Thanks to keep-alive, the connection stays open for subsequent requests, but responses still run over it sequentially one after another. 
+In practice, this is similar to HTTP/1.0—backpressure is handled at the connection level and does not slow down other connections. 
+The only case where it spreads is if a client sends multiple pipelined requests over a single connection, 
+in which case delaying one response naturally delays the ones after it.
+
+HTTP/2
+Here, many streams run concurrently over a single TCP connection, so backpressure exists on two levels: 
+per individual stream (via WINDOW_UPDATE frames) and across the entire TCP connection as a whole. For coalescing, 
+this is a crucial difference—if I called readDisable on the entire upstream TCP connection instead of just the specific stream because of one slow Waiter, 
+I would also pause completely unrelated requests on the server that share that same connection. The same risk exists on the client side: 
+when one slow stream fills up the shared connection-level limit, the other streams on that same connection stall as well.
+
+HTTP/3 (QUIC)
+Just like HTTP/2, it sends multiple streams concurrently over a single connection, except it runs over UDP via QUIC instead of TCP. 
+This eliminates TCP head-of-line blocking—when a packet is lost or one stream pauses, it does not block the other streams. However, 
+flow control still tracks both each individual stream (MAX_STREAM_DATA) and the entire connection (MAX_DATA). For watermarking with coalescing, 
+the same rule as HTTP/2 applies: throttling needs to happen at the individual stream level, and care must be taken so that one slow Waiter does not exhaust the shared 
+buffer or connection-level limit.
